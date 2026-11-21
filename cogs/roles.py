@@ -56,7 +56,8 @@ FACTION_ROLES = {
         "Campaign": 1477668128237420615,       
         "Age Of Sigmar": 1491162031880015945,  
         "Kill Team": 1491372593616392192,      
-        "Old World": 1491372847711391774,      
+        "Old World": 1491372847711391774,
+        "Bolt Action": 1573775830809841736,     
         "Gaming": 1520072097295106219        
     }
 }
@@ -91,6 +92,7 @@ EMOJIS = {
     "Age Of Sigmar": "<:Age_of_Sigmar:1439331241693286600>",
     "Kill Team": "<:Kill_Team:1491372232243675236>",
     "Old World": "<:Old_World:1491371903665963098>",
+    "Bolt Action": "🎖️",
     "Gaming": "🎮"
 }
 
