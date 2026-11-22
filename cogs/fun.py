@@ -24,6 +24,9 @@ import secrets
 import random
 import os
 import asyncio
+import re
+from typing import Literal, Optional
+from discord import app_commands
 
 class FunCommands(commands.Cog):
     def __init__(self, bot):
@@ -164,7 +167,7 @@ class FunCommands(commands.Cog):
         embed.add_field(
             name="🎲 **Warhammer 40k Εργαλεία**",
             value=(
-                "**`!math [A] [BS] [S] [T]`** - Υπολογίζει τις πιθανότητες στο Mathhammer.\n"
+                "**`/math`** - Πλήρης υπολογιστής Mathhammer (Slash Command).\n"
                 "**`!quote`** - Στέλνει μια τυχαία ατάκα από το lore του 40k.\n"
                 "**`!trivia`** - Ξεκινάει ένα γρήγορο παιχνίδι 40k lore trivia."
             ),
@@ -317,17 +320,130 @@ class FunCommands(commands.Cog):
         self.current_excuse_index += 1
         
         await ctx.send(f"«*{chosen_excuse}*»")
-        
-    # --- ΕΝΤΟΛΗ: MATHHAMMER ---
-    @commands.command(name="math")
-    async def mathhammer(self, ctx, attacks: int = 0, skill: int = 0, strength: int = 0, toughness: int = 0):
-        if attacks <= 0 or skill < 1 or skill > 6 or strength <= 0 or toughness <= 0:
-            await ctx.send("❌ Λάθος! Δοκίμασε: `!math [A] [BS/WS] [S] [T]`")
+
+    #--- ΕΝΤΟΛΗ: MATHHAMMER (11th Edition) ---
+    def _parse_dice(self, expr: str) -> Optional[float]:
+        """Μετατρέπει αριθμούς ή ζάρια (π.χ. 10, d6, 2d6+3, d3) στον μέσο όρο τους."""
+        expr = expr.lower().replace(" ", "")
+        if re.fullmatch(r"\d+(\.\d+)?", expr):
+            val = float(expr)
+            return val if val > 0 else None
+
+        match = re.fullmatch(r"(\d*)d(\d+)([+-]\d+)?", expr)
+        if not match:
+            return None
+
+        count = int(match.group(1)) if match.group(1) else 1
+        sides = int(match.group(2))
+        mod = int(match.group(3)) if match.group(3) else 0
+        if count <= 0 or sides <= 0:
+            return None
+
+        avg = count * ((sides + 1) / 2.0) + mod
+        return avg if avg > 0 else None
+
+    # --- SLASH COMMAND: /math (11th Edition Mathhammer) ---
+    @app_commands.command(name="math", description="Υπολογιστής Mathhammer (11th Edition)")
+    @app_commands.describe(
+        attacks="Number of attacks or dice (e.g., 10, d6, 2d6+3)",
+        skill="BS / WS or Auto-Hit (Torrent)",
+        strength="Weapon Strength (S)",
+        toughness="Target Toughness (T)",
+        ap="Armor Penetration (AP)",
+        save="Target Armor Save (Sv)",
+        damage="Damage per wound or dice (e.g., 1, 2, d3, d6+1)",
+        invuln="Target Invulnerable Save (optional)",
+        fnp="Target Feel No Pain (optional)",
+        reroll_hits="Hit roll rerolls (optional)",
+        reroll_wounds="Wound roll rerolls / Twin-Linked (optional)",
+        lethal_hits="Enable Lethal Hits (optional)",
+        devastating_wounds="Enable Devastating Wounds (optional)",
+        sustained_hits="Sustained Hits value, e.g., 1, 2, or d3 (optional)",
+        crit_hit="Critical Hit threshold (default 6+)",
+        crit_wound="Critical Wound / Anti-X threshold (default 6+)",
+    )
+    async def mathhammer(
+        self,
+        interaction: discord.Interaction,
+        attacks: str,
+        skill: Literal["2+", "3+", "4+", "5+", "6+", "Auto (Torrent)"],
+        strength: app_commands.Range[int, 1, 30],
+        toughness: app_commands.Range[int, 1, 30],
+        ap: Literal["0", "-1", "-2", "-3", "-4", "-5", "-6"],
+        save: Literal["2+", "3+", "4+", "5+", "6+", "None (7+)"],
+        damage: str,
+        invuln: Optional[Literal["2++", "3++", "4++", "5++", "6++"]] = None,
+        fnp: Optional[Literal["2+++", "3+++", "4+++", "5+++", "6+++"]] = None,
+        reroll_hits: Optional[Literal["Reroll 1s", "Reroll All"]] = None,
+        reroll_wounds: Optional[Literal["Reroll 1s", "Reroll All / Twin-Linked"]] = None,
+        lethal_hits: bool = False,
+        devastating_wounds: bool = False,
+        sustained_hits: Optional[str] = None,
+        crit_hit: Literal["6+", "5+", "4+"] = "6+",
+        crit_wound: Literal["6+", "5+", "4+", "3+", "2+"] = "6+",
+    ):
+        # Έλεγχος πεδίων με ζάρια
+        attacks_val = self._parse_dice(attacks)
+        if attacks_val is None:
+            await interaction.response.send_message(
+                "❌ Μη έγκυρο **Attacks**! Δοκίμασε αριθμό ή ζάρια (π.χ. `10`, `d6`, `2d6+3`).",
+                ephemeral=True,
+            )
             return
 
-        hit_chance = (7 - skill) / 6.0
-        expected_hits = attacks * hit_chance
-        
+        damage_val = self._parse_dice(damage)
+        if damage_val is None:
+            await interaction.response.send_message(
+                "❌ Μη έγκυρο **Damage**! Δοκίμασε αριθμό ή ζάρια (π.χ. `1`, `2`, `d3`, `d6+1`).",
+                ephemeral=True,
+            )
+            return
+
+        sustained_val = 0.0
+        if sustained_hits is not None:
+            parsed_sus = self._parse_dice(sustained_hits)
+            if parsed_sus is None:
+                await interaction.response.send_message(
+                    "❌ Μη έγκυρο **Sustained Hits**! Βάλε αριθμό ή ζάρι (π.χ. `1`, `2`, `d3`).",
+                    ephemeral=True,
+                )
+                return
+            sustained_val = parsed_sus
+
+        # 1. HIT ROLL
+        is_torrent = skill == "Auto (Torrent)"
+        crit_hit_val = int(crit_hit[0])
+
+        if is_torrent:
+            p_norm_hit = 1.0
+            p_crit_hit = 0.0
+        else:
+            skill_val = int(skill[0])
+            if skill_val <= crit_hit_val:
+                p_crit_base = (7 - crit_hit_val) / 6.0
+                p_norm_base = (crit_hit_val - skill_val) / 6.0
+                p_miss = (skill_val - 1) / 6.0
+            else:
+                p_crit_base = (7 - crit_hit_val) / 6.0
+                p_norm_base = 0.0
+                p_miss = (crit_hit_val - 1) / 6.0
+
+            hit_mult = 1.0
+            if reroll_hits == "Reroll All":
+                hit_mult += p_miss
+            elif reroll_hits == "Reroll 1s":
+                hit_mult += 1 / 6.0
+
+            p_norm_hit = p_norm_base * hit_mult
+            p_crit_hit = p_crit_base * hit_mult
+
+        expected_hits = attacks_val * (p_norm_hit + p_crit_hit * (1.0 + sustained_val))
+        auto_wounds = attacks_val * p_crit_hit if lethal_hits else 0.0
+        hits_rolling_to_wound = attacks_val * (
+            p_norm_hit + p_crit_hit * sustained_val + (0.0 if lethal_hits else p_crit_hit)
+        )
+
+        # 2. WOUND ROLL
         if strength >= toughness * 2:
             wound_target = 2
         elif strength > toughness:
@@ -336,20 +452,123 @@ class FunCommands(commands.Cog):
             wound_target = 4
         elif strength * 2 <= toughness:
             wound_target = 6
-        else: 
+        else:
             wound_target = 5
-            
-        wound_chance = (7 - wound_target) / 6.0
-        expected_wounds = expected_hits * wound_chance
 
-        message = (
-            f"🧮 **Mathhammer Report** 🧮\n"
-            f"**Επιθέσεις:** {attacks} | **Hit σε:** {skill}+ | **S:** {strength} vs **T:** {toughness} (Wound σε: {wound_target}+)\n"
-            f"----------\n"
-            f"🎯 Αναμενόμενα Hits: **{expected_hits:.2f}**\n"
-            f"🩸 Αναμενόμενα Wounds: **{expected_wounds:.2f}**\n"
+        crit_wound_val = int(crit_wound[0])
+        if wound_target <= crit_wound_val:
+            p_crit_w_base = (7 - crit_wound_val) / 6.0
+            p_norm_w_base = (crit_wound_val - wound_target) / 6.0
+            p_fail_w = (wound_target - 1) / 6.0
+        else:
+            p_crit_w_base = (7 - crit_wound_val) / 6.0
+            p_norm_w_base = 0.0
+            p_fail_w = (crit_wound_val - 1) / 6.0
+
+        wound_mult = 1.0
+        if reroll_wounds == "Reroll All / Twin-Linked":
+            wound_mult += p_fail_w
+        elif reroll_wounds == "Reroll 1s":
+            wound_mult += 1 / 6.0
+
+        p_norm_w = p_norm_w_base * wound_mult
+        p_crit_w = p_crit_w_base * wound_mult
+
+        if devastating_wounds:
+            dev_wounds = hits_rolling_to_wound * p_crit_w
+            normal_wounds = auto_wounds + hits_rolling_to_wound * p_norm_w
+        else:
+            dev_wounds = 0.0
+            normal_wounds = auto_wounds + hits_rolling_to_wound * (p_norm_w + p_crit_w)
+
+        expected_wounds = normal_wounds + dev_wounds
+
+        # 3. SAVING THROW
+        ap_val = abs(int(ap))
+        sv_val = 7 if save.startswith("None") else int(save[0])
+        inv_val = int(invuln[0]) if invuln else None
+
+        eff_armor = sv_val + ap_val
+        if inv_val is not None:
+            final_save = min(eff_armor, inv_val)
+            used_invuln = inv_val <= eff_armor
+        else:
+            final_save = eff_armor
+            used_invuln = False
+
+        if final_save >= 7:
+            p_fail_save = 1.0
+            save_label = "Κανένα (7+)"
+        else:
+            final_save = max(2, final_save)
+            p_fail_save = (final_save - 1) / 6.0
+            save_label = f"{final_save}++ (Invuln)" if used_invuln else f"{final_save}+"
+
+        unsaved_normal = normal_wounds * p_fail_save
+        total_unsaved = unsaved_normal + dev_wounds
+
+        # 4. DAMAGE & FEEL NO PAIN
+        raw_damage = total_unsaved * damage_val
+        if fnp is not None:
+            fnp_val = int(fnp[0])
+            final_damage = raw_damage * ((fnp_val - 1) / 6.0)
+        else:
+            final_damage = raw_damage
+
+        # ΜΟΡΦΟΠΟΙΗΣΗ EMBED
+        atk_disp = attacks.upper() if "d" in attacks.lower() else f"{attacks_val:g}"
+        if "d" in attacks.lower():
+            atk_disp += f" (μ.ο. {attacks_val:g})"
+
+        dmg_disp = damage.upper() if "d" in damage.lower() else f"{damage_val:g}"
+        if "d" in damage.lower():
+            dmg_disp += f" (μ.ο. {damage_val:g})"
+
+        active_flags = []
+        if lethal_hits:
+            active_flags.append("Lethal Hits")
+        if sustained_val > 0:
+            active_flags.append(f"Sustained Hits {sustained_hits.upper()}")
+        if devastating_wounds:
+            active_flags.append("Devastating Wounds")
+        if crit_hit != "6+" and not is_torrent:
+            active_flags.append(f"Crit Hit {crit_hit}")
+        if crit_wound != "6+":
+            active_flags.append(f"Crit Wound / Anti {crit_wound}")
+        if reroll_hits:
+            active_flags.append(f"{reroll_hits} (Hit)")
+        if reroll_wounds:
+            active_flags.append(f"{reroll_wounds} (Wound)")
+        if invuln:
+            active_flags.append(f"{invuln} Invuln")
+        if fnp:
+            active_flags.append(f"{fnp} FNP")
+
+        profile_text = (
+            f"**A:** {atk_disp} | **Hit:** {skill} | **S:** {strength} vs **T:** {toughness} ({wound_target}+)\n"
+            f"**AP:** {ap} | **Save:** {save} → **{save_label}** | **D:** {dmg_disp}"
         )
-        await ctx.send(message)
+
+        results_lines = [
+            f"🎯 Αναμενόμενα Hits: **{expected_hits:.2f}**",
+            f"🩸 Αναμενόμενα Wounds: **{expected_wounds:.2f}**"
+            + (f" *(εκ των οποίων **{dev_wounds:.2f}** Devastating)*" if devastating_wounds else ""),
+            f"🛡️ Πέρασαν το Save (Unsaved): **{total_unsaved:.2f}**",
+            f"💥 Αναμενόμενο Damage: **{final_damage:.2f}**"
+            + (f" *(μετά το {fnp} FNP)*" if fnp else ""),
+        ]
+
+        embed = discord.Embed(
+            title="🧮 Mathhammer Report",
+            description=profile_text,
+            color=discord.Color.gold(),
+        )
+        embed.add_field(name="Αποτελέσματα", value="\n".join(results_lines), inline=False)
+        if active_flags:
+            embed.add_field(name="⚡ Ενεργοί Κανόνες", value=" • ".join(active_flags), inline=False)
+        embed.set_footer(text="11th Edition Mathhammer • Υπολογισμός μέσων όρων (χωρίς overkill)")
+
+        await interaction.response.send_message(embed=embed)
         
     # --- ΕΝΤΟΛΗ: TRIVIA ---
     @commands.command(name="trivia")
