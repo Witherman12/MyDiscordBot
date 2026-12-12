@@ -4,3 +4,4 @@ certifi
 feedparser
 google-genai
 aiohttp
+beautifulsoup4
