@@ -13,11 +13,6 @@ from bs4 import BeautifulSoup
 from discord import app_commands
 from discord.ext import commands, tasks
 
-try:
-    from curl_cffi.requests import AsyncSession as CurlAsyncSession
-except ImportError:
-    CurlAsyncSession = None
-
 MONGO_URI = os.environ.get("MONGODB_URI")
 client = pymongo.MongoClient(MONGO_URI, tlsCAFile=certifi.where(), tlsAllowInvalidCertificates=True)
 db = client["GloriousDatabase"]
@@ -30,16 +25,6 @@ DEAL_CHECK_TIMES = [
 
 PRICE_RE = re.compile(r"(\d+(?:[.,]\d{1,2})?)")
 
-WARHAMMER_KEYWORDS = (
-    "warhammer", "40k", "40,000", "40000", "kill team", "age of sigmar",
-    "aos", "horus heresy", "old world", "citadel", "combat patrol",
-    "space marine", "tyranid", "necron", "ork", "chaos", "aeldari",
-    "drukhari", "astra militarum", "adepta sororitas", "custodes",
-    "mechanicus", "tau", "votann", "black templars", "blood angels",
-    "dark angels", "death guard", "thousand sons", "world eaters",
-    "emperor's children", "grey knights", "genestealer", "imperial knights",
-)
-
 
 def parse_price(text: str | None) -> float | None:
     if not text:
@@ -51,9 +36,16 @@ def parse_price(text: str | None) -> float | None:
     return float(match.group(1).replace(",", "."))
 
 
-def is_warhammer_item(title: str, url: str = "") -> bool:
-    haystack = f"{title} {url}".lower()
-    return any(kw in haystack for kw in WARHAMMER_KEYWORDS)
+def extract_all_prices(text: str | None) -> list[float]:
+    if not text:
+        return []
+    cleaned = text.replace("\xa0", " ")
+    vals = []
+    for m in PRICE_RE.findall(cleaned):
+        val = float(m.replace(",", "."))
+        if val > 0:
+            vals.append(val)
+    return vals
 
 
 class DealsTracker(commands.Cog):
@@ -75,117 +67,8 @@ class DealsTracker(commands.Cog):
     def cog_unload(self):
         self.check_deals_task.cancel()
 
-    async def _get_with_browser_tls(
-        self, session: aiohttp.ClientSession, url: str
-    ) -> tuple[int, str | None]:
-        """Χρησιμοποιεί curl_cffi (Chrome TLS) αν υπάρχει, αλλιώς aiohttp."""
-        if CurlAsyncSession is not None:
-            try:
-                async with CurlAsyncSession(impersonate="chrome") as c_session:
-                    resp = await c_session.get(url, timeout=20)
-                    return resp.status_code, resp.text
-            except Exception as e:
-                print(f"[Deals] curl_cffi error ({url}): {e}")
-                return 0, None
-
-        try:
-            async with session.get(url, headers=self.headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                return resp.status, await resp.text()
-        except Exception as e:
-            print(f"[Deals] aiohttp error ({url}): {e}")
-            return 0, None
-
     # ----------------------------------------------------
-    # 1. MONOKEROS STORE (Chrome TLS via curl_cffi -> API + HTML)
-    # ----------------------------------------------------
-    async def fetch_monokeros(
-        self, session: aiohttp.ClientSession, min_discount: int = 10
-    ) -> tuple[list[dict], str]:
-        deals = []
-        api_url = "https://www.monokeros-store.gr/wp-json/wc/store/v1/products?on_sale=true&per_page=100"
-        tls_tag = "curl_cffi" if CurlAsyncSession is not None else "aiohttp"
-
-        api_status, api_text = await self._get_with_browser_tls(session, api_url)
-        if api_status == 200 and api_text:
-            try:
-                import json
-
-                products = json.loads(api_text)
-                wh_count = 0
-                for item in products:
-                    name = item.get("name", "")
-                    link = item.get("permalink", "")
-                    cats = " ".join(c.get("name", "") for c in item.get("categories", []))
-                    if not is_warhammer_item(f"{name} {cats}", link):
-                        continue
-                    wh_count += 1
-
-                    prices = item.get("prices", {})
-                    minor = int(prices.get("currency_minor_unit") or 2)
-                    div = 10**minor
-                    regular = float(prices.get("regular_price") or 0) / div
-                    sale = float(prices.get("sale_price") or 0) / div
-                    if regular <= 0 or sale <= 0 or sale >= regular:
-                        continue
-
-                    discount = round((1 - sale / regular) * 100)
-                    if discount < min_discount:
-                        continue
-
-                    images = item.get("images") or []
-                    deals.append({
-                        "store": "Monokeros Store",
-                        "title": name,
-                        "url": link,
-                        "old_price": regular,
-                        "new_price": sale,
-                        "discount": discount,
-                        "image": images[0].get("src") if images else None,
-                        "color": discord.Color.purple(),
-                    })
-                return deals, f"[{tls_tag}] API 200 | {len(products)} on-sale | {wh_count} WH | **{len(deals)}** deals"
-            except Exception as e:
-                print(f"[Deals] Monokeros JSON parse error: {e}")
-
-        # HTML Fallback
-        html_url = "https://www.monokeros-store.gr/product-category/warhammer/"
-        html_status, html_text = await self._get_with_browser_tls(session, html_url)
-        if html_status != 200 or not html_text:
-            return deals, f"[{tls_tag}] API HTTP {api_status} | HTML HTTP {html_status}"
-
-        soup = BeautifulSoup(html_text, "html.parser")
-        cards = soup.select("li.product, .product-grid-item, .product-small")
-        raw_sales = 0
-        for card in cards:
-            del_el = card.select_one("del .amount, del")
-            ins_el = card.select_one("ins .amount, ins")
-            link_el = card.select_one("a.woocommerce-LoopProduct-link, a[href]")
-            title_el = card.select_one(".woocommerce-loop-product__title, .wd-entities-title, h2, h3")
-            if not (del_el and ins_el and link_el and title_el):
-                continue
-            old_p = parse_price(del_el.get_text())
-            new_p = parse_price(ins_el.get_text())
-            if not old_p or not new_p or new_p >= old_p:
-                continue
-            raw_sales += 1
-            discount = round((1 - new_p / old_p) * 100)
-            if discount < min_discount:
-                continue
-            img_el = card.select_one("img")
-            deals.append({
-                "store": "Monokeros Store",
-                "title": title_el.get_text(strip=True),
-                "url": link_el["href"],
-                "old_price": old_p,
-                "new_price": new_p,
-                "discount": discount,
-                "image": img_el.get("src") if img_el else None,
-                "color": discord.Color.purple(),
-            })
-        return deals, f"[{tls_tag}] API {api_status} → HTML 200 | {len(cards)} cards | {raw_sales} sales | **{len(deals)}** deals"
-
-    # ----------------------------------------------------
-    # 2. FANTASY SHOP (CS-Cart — 2 σελίδες + βελτιωμένα selectors)
+    # 1. FANTASY SHOP (CS-Cart — διορθωμένο parsing τιμών)
     # ----------------------------------------------------
     async def fetch_fantasy_shop(
         self, session: aiohttp.ClientSession, min_discount: int = 10
@@ -202,6 +85,7 @@ class DealsTracker(commands.Cog):
         discount_badges = 0
         max_disc = 0
         last_status = 0
+        badge_debug = []
 
         for url in pages:
             try:
@@ -214,21 +98,50 @@ class DealsTracker(commands.Cog):
                     total_cards += len(cards)
 
                     for card in cards:
-                        if card.select_one(".ty-product-labels__item--discount, .ty-discount-label, .ty-strike"):
+                        has_badge = bool(
+                            card.select_one(
+                                ".ty-product-labels__item--discount, .ty-discount-label, .ty-strike"
+                            )
+                        )
+                        if has_badge:
                             discount_badges += 1
 
-                        old_el = card.select_one(
-                            'span[id^="sec_list_price_"], span[id^="sec_old_price_"], .ty-strike, .ty-list-price'
-                        )
-                        new_el = card.select_one(
-                            'span[id^="sec_discounted_price_"], .ty-price .ty-price-num'
-                        )
                         title_el = card.select_one("a.product-title")
-                        if not (old_el and new_el and title_el):
+                        if not title_el:
                             continue
 
-                        old_p = parse_price(old_el.get_text())
-                        new_p = parse_price(new_el.get_text())
+                        # Συλλογή υποψήφιων παλιών τιμών
+                        old_vals = []
+                        for el in card.select(".ty-strike, .ty-list-price, span[id^='sec_list_price_'], span[id^='sec_old_price_']"):
+                            old_vals.extend(extract_all_prices(el.get_text(" ", strip=True)))
+
+                        # Συλλογή υποψήφιων νέων τιμών (εξαιρώντας strike / save-price)
+                        new_vals = []
+                        for el in card.select("span[id^='sec_discounted_price_'], .ty-price"):
+                            if el.find_parent(class_="ty-strike") or el.find_parent(class_="ty-save-price"):
+                                continue
+                            new_vals.extend(extract_all_prices(el.get_text(" ", strip=True)))
+
+                        old_p = max(old_vals) if old_vals else None
+                        new_p = min(new_vals) if new_vals else None
+
+                        # Fallback: αν υπάρχει badge αλλά δεν βρέθηκαν ξεχωριστά, πάρε τις τιμές από το price block
+                        if not (old_p and new_p and new_p < old_p):
+                            price_block = card.select_one(".ty-grid-list__price")
+                            if price_block:
+                                raw_txt = price_block.get_text(" ", strip=True)
+                                euro_nums = [
+                                    float(m.replace(",", "."))
+                                    for m in re.findall(r"(\d+(?:[.,]\d{1,2})?)\s*€", raw_txt)
+                                    if float(m.replace(",", ".")) > 0
+                                ]
+                                unique_nums = sorted(set(euro_nums))
+                                if len(unique_nums) >= 2:
+                                    new_p = unique_nums[0]
+                                    old_p = unique_nums[-1]
+                                elif has_badge and len(badge_debug) < 2:
+                                    badge_debug.append(raw_txt[:60])
+
                         if not old_p or not new_p or new_p >= old_p:
                             continue
 
@@ -259,16 +172,17 @@ class DealsTracker(commands.Cog):
             except Exception as e:
                 return deals, f"Error: {e}"
 
+        debug_note = f" | sample: `{'; '.join(badge_debug)}`" if badge_debug else ""
         return (
             deals,
-            f"HTTP {last_status} | {total_cards} cards | {discount_badges} badges | {raw_sales} sales (max {max_disc}%) | **{len(deals)}** deals (≥{min_discount}%)",
+            f"HTTP {last_status} | {total_cards} cards | {discount_badges} badges | {raw_sales} sales (max {max_disc}%) | **{len(deals)}** deals (≥{min_discount}%){debug_note}",
         )
 
     # ----------------------------------------------------
-    # 3. MINI VAULT (OpenCart — 2 σελίδες, χωρίς διπλό μέτρημα)
+    # 2. MINI VAULT (OpenCart — φίλτρο ≥21% για αποφυγή του standard -20%)
     # ----------------------------------------------------
     async def fetch_minivault(
-        self, session: aiohttp.ClientSession, min_discount: int = 25
+        self, session: aiohttp.ClientSession, min_discount: int = 21
     ) -> tuple[list[dict], str]:
         deals = []
         seen_urls = set()
@@ -339,23 +253,21 @@ class DealsTracker(commands.Cog):
     # ----------------------------------------------------
     # ΚΕΝΤΡΙΚΗ ΣΑΡΩΣΗ & ΑΠΟΣΤΟΛΗ ΣΤΟ DISCORD
     # ----------------------------------------------------
-    async def scan_all_stores(self, dry_run: bool = False) -> tuple[int, int, dict[str, str]]:
+    async def scan_all_stores(
+        self, dry_run: bool = False
+    ) -> tuple[list[dict], int, dict[str, str]]:
         all_deals = []
         diagnostics = {}
         async with aiohttp.ClientSession() as session:
-            m_deals, diagnostics["Monokeros Store"] = await self.fetch_monokeros(session, min_discount=10)
-            all_deals.extend(m_deals)
-            await asyncio.sleep(1.5)
-
             f_deals, diagnostics["Fantasy Shop"] = await self.fetch_fantasy_shop(session, min_discount=10)
             all_deals.extend(f_deals)
             await asyncio.sleep(1.5)
 
-            mv_deals, diagnostics["Mini Vault"] = await self.fetch_minivault(session, min_discount=25)
+            mv_deals, diagnostics["Mini Vault"] = await self.fetch_minivault(session, min_discount=21)
             all_deals.extend(mv_deals)
 
         if dry_run:
-            return len(all_deals), 0, diagnostics
+            return all_deals, 0, diagnostics
 
         is_first_seed = deals_col.count_documents({}) == 0
         channel = self.bot.get_channel(self.deals_channel_id)
@@ -401,15 +313,15 @@ class DealsTracker(commands.Cog):
             posted += 1
             await asyncio.sleep(2)
 
-        return len(all_deals), posted, diagnostics
+        return all_deals, posted, diagnostics
 
     @tasks.loop(time=DEAL_CHECK_TIMES)
     async def check_deals_task(self):
         print("\n--- 🏷️ ΣΑΡΩΣΗ ΠΡΟΣΦΟΡΩΝ 40K ---")
-        found, posted, diag = await self.scan_all_stores(dry_run=False)
+        deals, posted, diag = await self.scan_all_stores(dry_run=False)
         for store, info in diag.items():
             print(f"[Deals] {store}: {info}")
-        print(f"[Deals] Σύνολο: {found} προσφορές | Στάλθηκαν {posted} νέες.")
+        print(f"[Deals] Σύνολο: {len(deals)} προσφορές | Στάλθηκαν {posted} νέες.")
 
     @check_deals_task.before_loop
     async def before_check_deals(self):
@@ -423,17 +335,25 @@ class DealsTracker(commands.Cog):
     @app_commands.describe(dry_run="True για δοκιμή χωρίς αποστολή μηνυμάτων στο κανάλι")
     async def check_deals_cmd(self, interaction: discord.Interaction, dry_run: bool = True):
         await interaction.response.defer(ephemeral=True)
-        found, posted, diag = await self.scan_all_stores(dry_run=dry_run)
+        deals, posted, diag = await self.scan_all_stores(dry_run=dry_run)
         report = "\n".join(f"• **{store}:** {info}" for store, info in diag.items())
+
+        preview = ""
+        if dry_run and deals:
+            sample_lines = [
+                f"- **-{d['discount']}%** [{d['title']}](<{d['url']}>) ({d['old_price']:.2f}€ → **{d['new_price']:.2f}€** | {d['store']})"
+                for d in deals[:5]
+            ]
+            preview = "\n\n**Δείγμα προσφορών:**\n" + "\n".join(sample_lines)
 
         if dry_run:
             await interaction.followup.send(
-                f"🔍 **Dry Run ολοκληρώθηκε:** Εντοπίστηκαν **{found}** ενεργές εκπτώσεις.\n\n{report}",
+                f"🔍 **Dry Run ολοκληρώθηκε:** Εντοπίστηκαν **{len(deals)}** ενεργές εκπτώσεις.\n\n{report}{preview}",
                 ephemeral=True,
             )
         else:
             await interaction.followup.send(
-                f"✅ **Έλεγχος ολοκληρώθηκε:** Βρέθηκαν **{found}** εκπτώσεις, δημοσιεύτηκαν **{posted}** νέες.\n\n{report}",
+                f"✅ **Έλεγχος ολοκληρώθηκε:** Βρέθηκαν **{len(deals)}** εκπτώσεις, δημοσιεύτηκαν **{posted}** νέες.\n\n{report}",
                 ephemeral=True,
             )
 
