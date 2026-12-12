@@ -19,9 +19,8 @@ db = client["GloriousDatabase"]
 deals_col = db["Deals"]
 
 TZ_GREECE = ZoneInfo("Europe/Athens")
-# Έλεγχος 4 φορές την ημέρα (09:15, 13:15, 17:15, 21:15) για ευγενικό scraping
 DEAL_CHECK_TIMES = [
-    datetime.time(hour=h, minute=15, tzinfo=TZ_GREECE) for h in (9, 13, 17, 21)
+    datetime.time(hour=h, minute=15, tzinfo=TZ_GREECE) for h in (9, 21)
 ]
 
 PRICE_RE = re.compile(r"(\d+(?:[.,]\d{1,2})?)")
@@ -55,13 +54,14 @@ def is_warhammer_item(title: str, url: str = "") -> bool:
 class DealsTracker(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.deals_channel_id = 850011185314267177
+        self.deals_channel_id = 1416856517231116510
         self.headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
             ),
-            "Accept-Language": "el-GR,el;q=0.9,en;q=0.8",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "el-GR,el;q=0.9,en-US;q=0.8,en;q=0.7",
         }
 
     async def cog_load(self):
@@ -73,25 +73,31 @@ class DealsTracker(commands.Cog):
     # ----------------------------------------------------
     # 1. MONOKEROS STORE (WooCommerce Store API + HTML Fallback)
     # ----------------------------------------------------
-    async def fetch_monokeros(self, session: aiohttp.ClientSession, min_discount: int = 10) -> list[dict]:
+    async def fetch_monokeros(
+        self, session: aiohttp.ClientSession, min_discount: int = 10
+    ) -> tuple[list[dict], str]:
         deals = []
         api_url = "https://www.monokeros-store.gr/wp-json/wc/store/v1/products?on_sale=true&per_page=100"
+        api_status = "err"
         try:
             async with session.get(api_url, headers=self.headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                api_status = resp.status
                 if resp.status == 200:
                     products = await resp.json()
+                    wh_count = 0
                     for item in products:
                         name = item.get("name", "")
                         link = item.get("permalink", "")
                         cats = " ".join(c.get("name", "") for c in item.get("categories", []))
                         if not is_warhammer_item(f"{name} {cats}", link):
                             continue
+                        wh_count += 1
 
                         prices = item.get("prices", {})
-                        minor = int(prices.get("currency_minor_unit", 2))
+                        minor = int(prices.get("currency_minor_unit") or 2)
                         div = 10**minor
-                        regular = float(prices.get("regular_price", 0)) / div
-                        sale = float(prices.get("sale_price", 0)) / div
+                        regular = float(prices.get("regular_price") or 0) / div
+                        sale = float(prices.get("sale_price") or 0) / div
                         if regular <= 0 or sale <= 0 or sale >= regular:
                             continue
 
@@ -110,28 +116,31 @@ class DealsTracker(commands.Cog):
                             "image": images[0].get("src") if images else None,
                             "color": discord.Color.purple(),
                         })
-                    return deals
+                    return deals, f"API HTTP 200 | {len(products)} on-sale | {wh_count} WH | **{len(deals)}** deals"
         except Exception as e:
             print(f"[Deals] Monokeros API fallback λόγω: {e}")
 
-        # HTML Fallback αν το Store API είναι απενεργοποιημένο
+        # HTML Fallback
         url = "https://www.monokeros-store.gr/product-category/warhammer/"
         try:
             async with session.get(url, headers=self.headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 if resp.status != 200:
-                    return deals
+                    return deals, f"API HTTP {api_status} | HTML HTTP {resp.status}"
                 soup = BeautifulSoup(await resp.text(), "html.parser")
-                for card in soup.select("li.product"):
+                cards = soup.select("li.product, .product-grid-item, .product-small")
+                raw_sales = 0
+                for card in cards:
                     del_el = card.select_one("del .amount, del")
                     ins_el = card.select_one("ins .amount, ins")
                     link_el = card.select_one("a.woocommerce-LoopProduct-link, a[href]")
-                    title_el = card.select_one(".woocommerce-loop-product__title, h2, h3")
+                    title_el = card.select_one(".woocommerce-loop-product__title, .wd-entities-title, h2, h3")
                     if not (del_el and ins_el and link_el and title_el):
                         continue
                     old_p = parse_price(del_el.get_text())
                     new_p = parse_price(ins_el.get_text())
                     if not old_p or not new_p or new_p >= old_p:
                         continue
+                    raw_sales += 1
                     discount = round((1 - new_p / old_p) * 100)
                     if discount < min_discount:
                         continue
@@ -146,70 +155,73 @@ class DealsTracker(commands.Cog):
                         "image": img_el.get("src") if img_el else None,
                         "color": discord.Color.purple(),
                     })
+                return deals, f"API {api_status} → HTML 200 | {len(cards)} cards | {raw_sales} sales | **{len(deals)}** deals"
         except Exception as e:
-            print(f"[Deals] Monokeros HTML error: {e}")
-        return deals
+            return deals, f"Error: {e}"
 
     # ----------------------------------------------------
-    # 2. FANTASY SHOP (CS-Cart: 40k Κατηγορία & Ενεργά Promotions)
+    # 2. FANTASY SHOP (CS-Cart)
     # ----------------------------------------------------
-    async def fetch_fantasy_shop(self, session: aiohttp.ClientSession, min_discount: int = 10) -> list[dict]:
+    async def fetch_fantasy_shop(
+        self, session: aiohttp.ClientSession, min_discount: int = 10
+    ) -> tuple[list[dict], str]:
         deals = []
         base = "https://www.fantasy-shop.gr/"
-        pages = [
-            "https://www.fantasy-shop.gr/paixnidia-stratigikis-miniatoures/warhammer-40k/40k-wargame/?items_per_page=96&sort_by=timestamp&sort_order=desc",
-        ]
-        for url in pages:
-            try:
-                async with session.get(url, headers=self.headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                    if resp.status != 200:
-                        print(f"[Deals] Fantasy Shop HTTP {resp.status}")
+        url = "https://www.fantasy-shop.gr/paixnidia-stratigikis-miniatoures/warhammer-40k/40k-wargame/?items_per_page=96&sort_by=timestamp&sort_order=desc"
+        try:
+            async with session.get(url, headers=self.headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                if resp.status != 200:
+                    return deals, f"HTTP {resp.status}"
+                soup = BeautifulSoup(await resp.text(), "html.parser")
+                cards = soup.select(".ty-grid-list__item")
+                raw_sales = 0
+                for card in cards:
+                    old_el = card.select_one(".ty-list-price, .ty-strike")
+                    new_el = card.select_one(".ty-price .ty-price-num")
+                    title_el = card.select_one("a.product-title")
+                    if not (old_el and new_el and title_el):
                         continue
-                    soup = BeautifulSoup(await resp.text(), "html.parser")
-                    for card in soup.select(".ty-grid-list__item"):
-                        old_el = card.select_one(".ty-list-price, .ty-strike")
-                        new_el = card.select_one(".ty-price .ty-price-num")
-                        title_el = card.select_one("a.product-title")
-                        if not (old_el and new_el and title_el):
-                            continue
-                        old_p = parse_price(old_el.get_text())
-                        new_p = parse_price(new_el.get_text())
-                        if not old_p or not new_p or new_p >= old_p:
-                            continue
-                        discount = round((1 - new_p / old_p) * 100)
-                        if discount < min_discount:
-                            continue
-                        img_el = card.select_one("img")
-                        img_url = img_el.get("data-src") or img_el.get("src") if img_el else None
-                        deals.append({
-                            "store": "Fantasy Shop",
-                            "title": title_el.get_text(strip=True),
-                            "url": urljoin(base, title_el["href"]),
-                            "old_price": old_p,
-                            "new_price": new_p,
-                            "discount": discount,
-                            "image": urljoin(base, img_url) if img_url else None,
-                            "color": discord.Color.orange(),
-                        })
-                await asyncio.sleep(1.5)
-            except Exception as e:
-                print(f"[Deals] Fantasy Shop error: {e}")
-        return deals
+                    old_p = parse_price(old_el.get_text())
+                    new_p = parse_price(new_el.get_text())
+                    if not old_p or not new_p or new_p >= old_p:
+                        continue
+                    raw_sales += 1
+                    discount = round((1 - new_p / old_p) * 100)
+                    if discount < min_discount:
+                        continue
+                    img_el = card.select_one("img")
+                    img_url = img_el.get("data-src") or img_el.get("src") if img_el else None
+                    deals.append({
+                        "store": "Fantasy Shop",
+                        "title": title_el.get_text(strip=True),
+                        "url": urljoin(base, title_el["href"]),
+                        "old_price": old_p,
+                        "new_price": new_p,
+                        "discount": discount,
+                        "image": urljoin(base, img_url) if img_url else None,
+                        "color": discord.Color.orange(),
+                    })
+                return deals, f"HTTP 200 | {len(cards)} cards | {raw_sales} sales | **{len(deals)}** deals (≥{min_discount}%)"
+        except Exception as e:
+            return deals, f"Error: {e}"
 
     # ----------------------------------------------------
-    # 3. MINI VAULT (OpenCart: Φίλτρο >20% για να αγνοεί το standard -20%)
+    # 3. MINI VAULT (OpenCart)
     # ----------------------------------------------------
-    async def fetch_minivault(self, session: aiohttp.ClientSession, min_discount: int = 25) -> list[dict]:
+    async def fetch_minivault(
+        self, session: aiohttp.ClientSession, min_discount: int = 25
+    ) -> tuple[list[dict], str]:
         deals = []
         base = "https://www.minivault.gr/"
         url = "https://www.minivault.gr/warhammer-40k?limit=100"
         try:
             async with session.get(url, headers=self.headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 if resp.status != 200:
-                    print(f"[Deals] Mini Vault HTTP {resp.status}")
-                    return deals
+                    return deals, f"HTTP {resp.status}"
                 soup = BeautifulSoup(await resp.text(), "html.parser")
-                for card in soup.select(".product-thumb, .product-layout"):
+                cards = soup.select(".product-thumb, .product-layout")
+                raw_sales = 0
+                for card in cards:
                     old_el = card.select_one(".price-old")
                     new_el = card.select_one(".price-new")
                     link_el = card.select_one(".name a, h4 a")
@@ -219,6 +231,7 @@ class DealsTracker(commands.Cog):
                     new_p = parse_price(new_el.get_text())
                     if not old_p or not new_p or new_p >= old_p:
                         continue
+                    raw_sales += 1
                     discount = round((1 - new_p / old_p) * 100)
                     if discount < min_discount:
                         continue
@@ -234,33 +247,37 @@ class DealsTracker(commands.Cog):
                         "image": urljoin(base, img_url) if img_url else None,
                         "color": discord.Color.teal(),
                     })
+                return deals, f"HTTP 200 | {len(cards)} cards | {raw_sales} sales | **{len(deals)}** deals (≥{min_discount}%)"
         except Exception as e:
-            print(f"[Deals] Mini Vault error: {e}")
-        return deals
+            return deals, f"Error: {e}"
 
     # ----------------------------------------------------
     # ΚΕΝΤΡΙΚΗ ΣΑΡΩΣΗ & ΑΠΟΣΤΟΛΗ ΣΤΟ DISCORD
     # ----------------------------------------------------
-    async def scan_all_stores(self, dry_run: bool = False) -> tuple[int, int]:
+    async def scan_all_stores(self, dry_run: bool = False) -> tuple[int, int, dict[str, str]]:
         all_deals = []
+        diagnostics = {}
         async with aiohttp.ClientSession() as session:
-            all_deals.extend(await self.fetch_monokeros(session, min_discount=10))
+            m_deals, diagnostics["Monokeros Store"] = await self.fetch_monokeros(session, min_discount=10)
+            all_deals.extend(m_deals)
             await asyncio.sleep(1.5)
-            all_deals.extend(await self.fetch_fantasy_shop(session, min_discount=10))
+
+            f_deals, diagnostics["Fantasy Shop"] = await self.fetch_fantasy_shop(session, min_discount=10)
+            all_deals.extend(f_deals)
             await asyncio.sleep(1.5)
-            all_deals.extend(await self.fetch_minivault(session, min_discount=25))
+
+            mv_deals, diagnostics["Mini Vault"] = await self.fetch_minivault(session, min_discount=25)
+            all_deals.extend(mv_deals)
 
         if dry_run:
-            return len(all_deals), 0
+            return len(all_deals), 0, diagnostics
 
-        # Αν η βάση είναι τελείως άδεια (1η φορά), κάνουμε seed χωρίς spam
         is_first_seed = deals_col.count_documents({}) == 0
         channel = self.bot.get_channel(self.deals_channel_id)
         posted = 0
 
         for deal in all_deals:
             existing = deals_col.find_one({"_id": deal["url"]})
-            # Στέλνουμε μόνο αν είναι νέα προσφορά ή αν έπεσε κι άλλο η τιμή
             if existing and deal["new_price"] >= existing.get("new_price", 0):
                 continue
 
@@ -299,13 +316,15 @@ class DealsTracker(commands.Cog):
             posted += 1
             await asyncio.sleep(2)
 
-        return len(all_deals), posted
+        return len(all_deals), posted, diagnostics
 
     @tasks.loop(time=DEAL_CHECK_TIMES)
     async def check_deals_task(self):
         print("\n--- 🏷️ ΣΑΡΩΣΗ ΠΡΟΣΦΟΡΩΝ 40K ---")
-        found, posted = await self.scan_all_stores(dry_run=False)
-        print(f"[Deals] Βρέθηκαν {found} προσφορές | Στάλθηκαν {posted} νέες.")
+        found, posted, diag = await self.scan_all_stores(dry_run=False)
+        for store, info in diag.items():
+            print(f"[Deals] {store}: {info}")
+        print(f"[Deals] Σύνολο: {found} προσφορές | Στάλθηκαν {posted} νέες.")
 
     @check_deals_task.before_loop
     async def before_check_deals(self):
@@ -319,15 +338,17 @@ class DealsTracker(commands.Cog):
     @app_commands.describe(dry_run="True για δοκιμή χωρίς αποστολή μηνυμάτων στο κανάλι")
     async def check_deals_cmd(self, interaction: discord.Interaction, dry_run: bool = True):
         await interaction.response.defer(ephemeral=True)
-        found, posted = await self.scan_all_stores(dry_run=dry_run)
+        found, posted, diag = await self.scan_all_stores(dry_run=dry_run)
+        report = "\n".join(f"• **{store}:** {info}" for store, info in diag.items())
+
         if dry_run:
             await interaction.followup.send(
-                f"🔍 **Dry Run ολοκληρώθηκε:** Εντοπίστηκαν **{found}** ενεργές εκπτώσεις (δεν στάλθηκαν στο κανάλι).",
+                f"🔍 **Dry Run ολοκληρώθηκε:** Εντοπίστηκαν **{found}** ενεργές εκπτώσεις.\n\n{report}",
                 ephemeral=True,
             )
         else:
             await interaction.followup.send(
-                f"✅ **Έλεγχος ολοκληρώθηκε:** Βρέθηκαν **{found}** εκπτώσεις, δημοσιεύτηκαν **{posted}** νέες.",
+                f"✅ **Έλεγχος ολοκληρώθηκε:** Βρέθηκαν **{found}** εκπτώσεις, δημοσιεύτηκαν **{posted}** νέες.\n\n{report}",
                 ephemeral=True,
             )
 
