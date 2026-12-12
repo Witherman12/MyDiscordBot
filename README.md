@@ -8,7 +8,7 @@
 ![Gemini](https://img.shields.io/badge/AI-Gemini%203.5%20Flash%20Lite-8E75B2?style=flat&logo=googlegemini&logoColor=white)
 ![Render](https://img.shields.io/badge/Hosted%20on-Render-46E3B7?style=flat&logo=render&logoColor=black)
 
-Ένα Discord bot με θεματολογία **Warhammer 40,000**, σχεδιασμένο για την ολοκληρωμένη διαχείριση και ψυχαγωγία community server: AI Servitor chatbot, σύστημα Levels/XP, καταγραφή μαχών & στατιστικών, εργαλεία 40k (Mathhammer 11th Edition, Trivia, Quotes), ημερήσιες ενημερώσεις & γενέθλια, live faction census, news scanner και πλήρη Audit Logs.
+Ένα Discord bot με θεματολογία **Warhammer 40,000**, σχεδιασμένο για την ολοκληρωμένη διαχείριση και ψυχαγωγία community server: AI Servitor chatbot, σύστημα Levels/XP, καταγραφή μαχών & στατιστικών, εργαλεία 40k (Mathhammer 11th Edition, Trivia, Quotes), ημερήσιες ενημερώσεις & γενέθλια, live faction census, news scanner, 40k deals radar και πλήρη Audit Logs.
 
 ---
 
@@ -18,11 +18,12 @@
 - **📊 Levels, XP & Προσευχές (`MongoDB`)**: Καταγραφή εμπειρίας μελών, leaderboard βετεράνων (`!toprank`) και ημερήσια προσευχή για bonus XP (`!pray`).
 - **⚔️ Match Tracker & Στατιστικά (`MongoDB`)**: Καταγραφή νικών, ηττών και ισοπαλιών με Slash Commands και Autocomplete στρατών, Top 5 Factions και υπολογισμός Win Rate.
 - **🎲 Warhammer 40k Εργαλεία**: Πλήρης υπολογιστής Mathhammer 11th Edition (`/math`) με AP, Save, Damage, ζάρια (`d3`, `2d6+3`), Invuln, FNP, Rerolls & Weapon Abilities, τυχαίες ατάκες από το lore (`!quote`) και 40k lore trivia (`!trivia`).
+- **🏷️ 40k Deals Radar (`MongoDB`)**: Αυτόματη σάρωση εκπτώσεων 4 φορές την ημέρα σε ελληνικά καταστήματα (*Monokeros Store, Fantasy Shop, Mini Vault*) με έξυπνα φίλτρα έκπτωσης (π.χ. ≥25% στο Mini Vault για αποφυγή του standard -20%) και ενημέρωση μόνο για νέες προσφορές ή περαιτέρω πτώσεις τιμών.
 - **🎂 Ημερήσιες Ενημερώσεις, Καιρός & Γενέθλια**: Διαχείριση γενεθλίων μελών (`!setbday`, `!bday`, `!bdaylist`) και αυτοματοποιημένες ημερήσιες ειδοποιήσεις/καιρός μέσω `WEATHER_API_KEY`.
 - **🤡 Fun & Community Utilities**: Εντολές ψυχαγωγίας, ζάρια, soundbites (`!glorious`), phrase counter (`!counter`) και 40k memes (`!overwatch`, `!sus`, `!excuse`).
 - **📋 Live Faction Census**: Αυτόματη ενημέρωση πίνακα καταμέτρησης στρατών (Imperium, Chaos, Xenos) σε πραγματικό χρόνο.
-- **📡 40k News Scanner**: Αυτόματη σάρωση RSS feeds (*Tabletop Battles, Auspex Tactics, Wargamer, Official Warhammer*) με φιλτράρισμα keywords για Warhammer 40k.
-- **🛡️ Audit Logs & Database Backup**: Καταγραφή διαγραφών, επεξεργασιών (με `on_raw_message_edit` για παλιά/uncached μηνύματα), bans/unbans, timeouts, nicknames, ρόλων και voice activity, καθώς και εξαγωγή της MongoDB σε JSON (`/backup`).
+- **📡 40k News Scanner**: Αυτόματη ωριαία σάρωση RSS feeds (*Tabletop Battles, Auspex Tactics, Wargamer, Official Warhammer*) με φιλτράρισμα ανά πηγή και word-boundary blacklist για Warhammer 40k.
+- **🛡️ Audit Logs & Database Backup**: Καταγραφή διαγραφών, επεξεργασιών (με `on_raw_message_edit` για παλιά/uncached μηνύματα), bans/unbans, timeouts, nicknames, ρόλων και voice activity, καθώς και εξαγωγή της MongoDB σε JSON (`/backup`, εξαιρώντας τα `News` & `Deals`).
 
 ---
 
@@ -78,7 +79,8 @@
 | `!setlevel [@user] [level]` | Ορίζει χειροκίνητα το Level κάποιου παίκτη. |
 | `!setbday [HH/MM] [@user]` | Ορίζει ή αλλάζει τα γενέθλια κάποιου μέλους. |
 | `/undo_report` | Διαγράφει έναν αγώνα που καταγράφηκε λάθος (Slash Command). |
-| `/backup` | Κατεβάζει όλη τη βάση δεδομένων σε JSON αρχείο (Slash Command). |
+| `/backup` | Κατεβάζει τη βάση δεδομένων σε JSON αρχείο (Slash Command). |
+| `/check_deals` | Χειροκίνητος έλεγχος προσφορών 40k με επιλογή `dry_run` (Slash Command). |
 | `!setup_roles` | Δημιουργεί/Ενημερώνει το Live Panel καταμέτρησης των Factions. |
 
 ### 🎭 Επικοινωνία, Roleplay & AI
@@ -106,6 +108,7 @@
 ├── cogs/
 │   ├── chat.py                # AI Servitor (Gemini), δυναμικοί ρόλοι & puppet commands
 │   ├── daily.py               # Ημερήσιες ενημερώσεις, καιρός & σύστημα γενεθλίων
+│   ├── deals.py               # Αυτόματο 40k Deals Radar & /check_deals
 │   ├── fun.py                 # 40k εργαλεία (/math, !quote, !trivia) & fun εντολές
 │   ├── levels.py              # Σύστημα XP, !rank, !toprank, !pray & !setlevel
 │   ├── logs.py                # Audit Logs (messages, voice, roles, moderation)

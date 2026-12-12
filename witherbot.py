@@ -56,53 +56,25 @@ class WitherBot(commands.Bot):
 
     async def setup_hook(self):
         print("⏳ Ξεκινάει η φόρτωση των Cogs...", flush=True)
-        try:
-            await self.load_extension("cogs.fun")
-            print("✅ [1] Το cogs.fun φορτώθηκε!", flush=True)
-        except Exception as e:
-            print(f"❌ Σφάλμα στο fun: {e}", flush=True)
-            
-        try:
-            await self.load_extension("cogs.news")
-            print("✅ [2] Το cogs.news φορτώθηκε!", flush=True)
-        except Exception as e:
-            print(f"❌ Σφάλμα στο news: {e}", flush=True)
-            
-        try:
-            await self.load_extension("cogs.levels")
-            print("✅ [3] Το cogs.levels φορτώθηκε!", flush=True)
-        except Exception as e:
-            print(f"❌ Σφάλμα στο levels: {e}", flush=True)
 
-        try:
-            await self.load_extension("cogs.daily")
-            print("✅ [4] Το cogs.daily φορτώθηκε!", flush=True)
-        except Exception as e:
-            print(f"❌ Σφάλμα στο daily: {e}", flush=True)
-            
-        try:
-            await self.load_extension("cogs.roles")
-            print("✅ [5] Το cogs.roles φορτώθηκε!", flush=True)
-        except Exception as e:
-            print(f"❌ Σφάλμα στο roles: {e}", flush=True)
-            
-        try:
-            await self.load_extension("cogs.chat")
-            print("✅ [6] Το cogs.chat φορτώθηκε!", flush=True)
-        except Exception as e:
-            print(f"❌ Σφάλμα στο chat: {e}", flush=True)
-        
-        try:
-            await self.load_extension("cogs.logs")
-            print("✅ [7] Το cogs.logs φορτώθηκε!", flush=True)
-        except Exception as e:
-            print(f"❌ Σφάλμα στο logs: {e}", flush=True)
-            
-        try:
-            await self.load_extension("cogs.stats")
-            print("✅ [8] Το cogs.stats φορτώθηκε!", flush=True)
-        except Exception as e:
-            print(f"❌ Σφάλμα στο stats: {e}", flush=True)
+        cogs_to_load = [
+            "cogs.fun",
+            "cogs.news",
+            "cogs.levels",
+            "cogs.daily",
+            "cogs.roles",
+            "cogs.chat",
+            "cogs.logs",
+            "cogs.stats",
+            "cogs.deals",
+        ]
+
+        for i, cog in enumerate(cogs_to_load, start=1):
+            try:
+                await self.load_extension(cog)
+                print(f"✅ [{i}] Το {cog} φορτώθηκε!", flush=True)
+            except Exception as e:
+                print(f"❌ Σφάλμα στο {cog}: {e}", flush=True)
 
         # Συγχρονισμός των Slash Commands
         try:
