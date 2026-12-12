@@ -5,3 +5,4 @@ feedparser
 google-genai
 aiohttp
 beautifulsoup4
+curl-cffi
