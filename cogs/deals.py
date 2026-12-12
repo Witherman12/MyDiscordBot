@@ -51,7 +51,7 @@ def extract_all_prices(text: str | None) -> list[float]:
 class DealsTracker(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.deals_channel_id = 1416856517231116510
+        self.deals_channel_id = 850011185314267177
         self.headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
