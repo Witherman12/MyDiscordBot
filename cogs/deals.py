@@ -269,9 +269,16 @@ class DealsTracker(commands.Cog):
         if dry_run:
             return all_deals, 0, diagnostics
 
-        is_first_seed = deals_col.count_documents({}) == 0
         channel = self.bot.get_channel(self.deals_channel_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(self.deals_channel_id)
+            except Exception as e:
+                print(f"❌ [Deals] Δεν βρέθηκε το κανάλι {self.deals_channel_id}: {e}")
+                return all_deals, 0, diagnostics
+
         posted = 0
+        max_posts_per_run = 10
 
         for deal in all_deals:
             existing = deals_col.find_one({"_id": deal["url"]})
@@ -293,7 +300,7 @@ class DealsTracker(commands.Cog):
                 upsert=True,
             )
 
-            if is_first_seed or not channel:
+            if posted >= max_posts_per_run:
                 continue
 
             embed = discord.Embed(
@@ -309,9 +316,12 @@ class DealsTracker(commands.Cog):
                 embed.set_thumbnail(url=deal["image"])
             embed.set_footer(text="Glorious Deals Radar • Οι τιμές ενδέχεται να αλλάξουν")
 
-            await channel.send(embed=embed)
-            posted += 1
-            await asyncio.sleep(2)
+            try:
+                await channel.send(embed=embed)
+                posted += 1
+                await asyncio.sleep(2)
+            except Exception as e:
+                print(f"❌ [Deals] Αποτυχία αποστολής embed στο Discord: {e}")
 
         return all_deals, posted, diagnostics
 
