@@ -102,7 +102,7 @@ def extract_card_image(card, base: str) -> str | None:
 class DealsTracker(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.deals_channel_id = 850011185314267177
+        self.deals_channel_id = 1416855707986166002
         self.headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -215,7 +215,7 @@ class DealsTracker(commands.Cog):
                             "new_price": new_p,
                             "discount": discount,
                             "image": extract_card_image(card, base),
-                            "color": discord.Color.orange(),
+                            "color": discord.Colour.dark_orange(),
                         })
                 await asyncio.sleep(1.5)
             except Exception as e:
@@ -286,7 +286,7 @@ class DealsTracker(commands.Cog):
                             "new_price": new_p,
                             "discount": discount,
                             "image": extract_card_image(card, base),
-                            "color": discord.Color.teal(),
+                            "color": discord.Colour.dark_blue(),
                         })
                 await asyncio.sleep(1.5)
             except Exception as e:
