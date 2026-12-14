@@ -2,7 +2,7 @@ import asyncio
 import datetime
 import os
 import re
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -48,6 +48,57 @@ def extract_all_prices(text: str | None) -> list[float]:
     return vals
 
 
+def normalize_image_url(raw_url: str | None, base: str) -> str | None:
+    if not raw_url:
+        return None
+    raw_url = raw_url.strip()
+    if not raw_url or raw_url.startswith("data:"):
+        return None
+    full = urljoin(base, raw_url)
+    if not full.startswith(("http://", "https://")):
+        return None
+    parts = urlsplit(full)
+    if parts.path.lower().endswith(".svg"):
+        return None
+    safe_path = quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
+    return urlunsplit((parts.scheme, parts.netloc, safe_path, parts.query, ""))
+
+
+def extract_card_image(card, base: str) -> str | None:
+    candidates = card.select("img.ty-pict, .ty-grid-list__image img, .image img, img")
+    attrs = (
+        "data-src",
+        "data-original",
+        "data-lazy",
+        "data-lazy-src",
+        "data-srcset",
+        "srcset",
+        "src",
+    )
+    for img in candidates:
+        for attr in attrs:
+            val = img.get(attr)
+            if not val:
+                continue
+            if "srcset" in attr:
+                val = val.split(",")[0].strip().split(" ")[0]
+            clean = normalize_image_url(val, base)
+            if clean:
+                return clean
+
+    for source in card.select("picture source"):
+        for attr in ("data-srcset", "srcset"):
+            val = source.get(attr)
+            if not val:
+                continue
+            val = val.split(",")[0].strip().split(" ")[0]
+            clean = normalize_image_url(val, base)
+            if clean:
+                return clean
+
+    return None
+
+
 class DealsTracker(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -68,7 +119,7 @@ class DealsTracker(commands.Cog):
         self.check_deals_task.cancel()
 
     # ----------------------------------------------------
-    # 1. FANTASY SHOP (CS-Cart — διορθωμένο parsing τιμών)
+    # 1. FANTASY SHOP (CS-Cart — διορθωμένο parsing τιμών & εικόνων)
     # ----------------------------------------------------
     async def fetch_fantasy_shop(
         self, session: aiohttp.ClientSession, min_discount: int = 10
@@ -156,8 +207,6 @@ class DealsTracker(commands.Cog):
                         if discount < min_discount:
                             continue
 
-                        img_el = card.select_one("img")
-                        img_url = img_el.get("data-src") or img_el.get("src") if img_el else None
                         deals.append({
                             "store": "Fantasy Shop",
                             "title": title_el.get_text(strip=True),
@@ -165,7 +214,7 @@ class DealsTracker(commands.Cog):
                             "old_price": old_p,
                             "new_price": new_p,
                             "discount": discount,
-                            "image": urljoin(base, img_url) if img_url else None,
+                            "image": extract_card_image(card, base),
                             "color": discord.Color.orange(),
                         })
                 await asyncio.sleep(1.5)
@@ -229,8 +278,6 @@ class DealsTracker(commands.Cog):
                         if discount < min_discount:
                             continue
 
-                        img_el = card.select_one("img")
-                        img_url = img_el.get("data-src") or img_el.get("src") if img_el else None
                         deals.append({
                             "store": "Mini Vault",
                             "title": link_el.get_text(strip=True),
@@ -238,7 +285,7 @@ class DealsTracker(commands.Cog):
                             "old_price": old_p,
                             "new_price": new_p,
                             "discount": discount,
-                            "image": urljoin(base, img_url) if img_url else None,
+                            "image": extract_card_image(card, base),
                             "color": discord.Color.teal(),
                         })
                 await asyncio.sleep(1.5)
@@ -251,7 +298,7 @@ class DealsTracker(commands.Cog):
         )
 
     # ----------------------------------------------------
-    # ΚΕΝΤΡΙΚΗ ΣΑΡΩΣΗ & ΑΠΟΣΤΟΛΗ ΣΤΟ DISCORD
+    # ΚΕΝΤΡΙΚΗ ΣΑΡΩΣΗ & ΕΞΥΠΝΗ ΑΠΟΣΤΟΛΗ (ANTI-SPAM DIGEST)
     # ----------------------------------------------------
     async def scan_all_stores(
         self, dry_run: bool = False
@@ -266,6 +313,9 @@ class DealsTracker(commands.Cog):
             mv_deals, diagnostics["Mini Vault"] = await self.fetch_minivault(session, min_discount=21)
             all_deals.extend(mv_deals)
 
+        # Φίλτρο ελάχιστης αρχικής τιμής (αγνοεί φθηνά χρώματα/πινέλα κάτω από 10€)
+        all_deals = [d for d in all_deals if d["old_price"] >= 10.0]
+
         if dry_run:
             return all_deals, 0, diagnostics
 
@@ -277,14 +327,25 @@ class DealsTracker(commands.Cog):
                 print(f"❌ [Deals] Δεν βρέθηκε το κανάλι {self.deals_channel_id}: {e}")
                 return all_deals, 0, diagnostics
 
-        posted = 0
-        max_posts_per_run = 10
-
+        # 1. Φιλτράρισμα μόνο των πραγματικά νέων deals (ή επιπλέον πτώσης ≥ 2€)
+        new_deals = []
         for deal in all_deals:
             existing = deals_col.find_one({"_id": deal["url"]})
-            if existing and deal["new_price"] >= existing.get("new_price", 0):
-                continue
+            if existing:
+                prev_price = existing.get("new_price", 0)
+                if deal["new_price"] > prev_price - 2.0:
+                    continue
+            new_deals.append(deal)
 
+        if not new_deals:
+            return all_deals, 0, diagnostics
+
+        # 2. Ταξινόμηση: οι μεγαλύτερες εκπτώσεις πάντα πρώτες
+        new_deals.sort(key=lambda d: (-d["discount"], d["new_price"]))
+
+        # 3. Αποθήκευση στη βάση
+        now_iso = datetime.datetime.now(TZ_GREECE).isoformat()
+        for deal in new_deals:
             deals_col.update_one(
                 {"_id": deal["url"]},
                 {
@@ -294,34 +355,71 @@ class DealsTracker(commands.Cog):
                         "old_price": deal["old_price"],
                         "new_price": deal["new_price"],
                         "discount": deal["discount"],
-                        "updated_at": datetime.datetime.now(TZ_GREECE).isoformat(),
+                        "updated_at": now_iso,
                     }
                 },
                 upsert=True,
             )
 
-            if posted >= max_posts_per_run:
-                continue
+        # 4. Αποστολή στο Discord:
+        #    - 1 έως 3 deals -> ξεχωριστά embeds με thumbnail
+        #    - 4+ deals      -> συγκεντρωτικό Digest Embed (έως top 25 deals)
+        posted = 0
+        if len(new_deals) <= 3:
+            for deal in new_deals:
+                embed = discord.Embed(
+                    title=f"🏷️ -{deal['discount']}% | {deal['title']}",
+                    url=deal["url"],
+                    description=(
+                        f"**Κατάστημα:** {deal['store']}\n"
+                        f"**Τιμή:** ~~{deal['old_price']:.2f}€~~ → **{deal['new_price']:.2f}€**"
+                    ),
+                    color=deal["color"],
+                )
+                img = deal.get("image")
+                if img:
+                    embed.set_thumbnail(url=img)
+                embed.set_footer(text="Glorious Deals Radar • Οι τιμές ενδέχεται να αλλάξουν")
 
-            embed = discord.Embed(
-                title=f"🏷️ -{deal['discount']}% | {deal['title']}",
-                url=deal["url"],
-                description=(
-                    f"**Κατάστημα:** {deal['store']}\n"
-                    f"**Τιμή:** ~~{deal['old_price']:.2f}€~~ → **{deal['new_price']:.2f}€**"
-                ),
-                color=deal["color"],
-            )
-            if deal.get("image"):
-                embed.set_thumbnail(url=deal["image"])
-            embed.set_footer(text="Glorious Deals Radar • Οι τιμές ενδέχεται να αλλάξουν")
+                try:
+                    await channel.send(embed=embed)
+                    posted += 1
+                    await asyncio.sleep(2)
+                except Exception as e:
+                    print(f"❌ [Deals] Αποτυχία αποστολής embed: {e}")
+        else:
+            top_deals = new_deals[:25]
+            extra_count = len(new_deals) - len(top_deals)
 
-            try:
-                await channel.send(embed=embed)
-                posted += 1
-                await asyncio.sleep(2)
-            except Exception as e:
-                print(f"❌ [Deals] Αποτυχία αποστολής embed στο Discord: {e}")
+            chunk_size = 15
+            for idx in range(0, len(top_deals), chunk_size):
+                chunk = top_deals[idx : idx + chunk_size]
+                lines = [
+                    f"• **-{d['discount']}%** [{d['title']}]({d['url']}) — "
+                    f"~~{d['old_price']:.2f}€~~ → **{d['new_price']:.2f}€** *({d['store']})*"
+                    for d in chunk
+                ]
+                title = (
+                    f"🔥 {len(new_deals)} Νέες Προσφορές 40k!"
+                    if idx == 0
+                    else "🔥 Συνέχεια Προσφορών 40k"
+                )
+                embed = discord.Embed(
+                    title=title,
+                    description="\n".join(lines),
+                    color=discord.Color.gold(),
+                )
+                footer_txt = "Glorious Deals Radar • Ταξινομημένα από τη μεγαλύτερη έκπτωση"
+                if extra_count > 0 and idx + chunk_size >= len(top_deals):
+                    footer_txt += f" (+{extra_count} ακόμα μικρότερες εκπτώσεις)"
+                embed.set_footer(text=footer_txt)
+
+                try:
+                    await channel.send(embed=embed)
+                    posted += len(chunk)
+                    await asyncio.sleep(2)
+                except Exception as e:
+                    print(f"❌ [Deals] Αποτυχία αποστολής digest embed: {e}")
 
         return all_deals, posted, diagnostics
 
@@ -351,7 +449,8 @@ class DealsTracker(commands.Cog):
         preview = ""
         if dry_run and deals:
             sample_lines = [
-                f"- **-{d['discount']}%** [{d['title']}](<{d['url']}>) ({d['old_price']:.2f}€ → **{d['new_price']:.2f}€** | {d['store']})"
+                f"- {'🖼️' if d.get('image') else '🚫'} **-{d['discount']}%** [{d['title']}](<{d['url']}>) "
+                f"({d['old_price']:.2f}€ → **{d['new_price']:.2f}€** | {d['store']})"
                 for d in deals[:5]
             ]
             preview = "\n\n**Δείγμα προσφορών:**\n" + "\n".join(sample_lines)
