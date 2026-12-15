@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import os
 import re
+import unicodedata
 from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
@@ -25,7 +26,6 @@ ALERT_CHANNEL_ID = 1416775397940531220
 
 MY_USER_ID = 522869870178729985
 
-# Προαιρετικό: λέξεις-κλειδιά για κόκκινο 🚨 alert (άφησέ το () για όλες τις ανακοινώσεις)
 def normalize_greek(text: str) -> str:
     """Μετατρέπει σε πεζά και αφαιρεί τόνους (π.χ. 'Χαλκίδα' -> 'χαλκιδα')."""
     nfd = unicodedata.normalize("NFD", text.lower())
