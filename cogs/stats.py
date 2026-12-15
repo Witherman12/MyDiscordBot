@@ -182,7 +182,8 @@ class MatchTracker(commands.Cog):
         collection_names = db.list_collection_names()
         
         for coll_name in collection_names:
-            if coll_name.lower() in ("news", "deals"): continue # Αποφυγή backup για τις συλλογές "news" και "deals"
+            # Αποφυγή backup για τις συλλογές "news", "deals" και "hellenictrain"
+            if coll_name.lower() in ("news", "deals", "hellenictrain"): continue 
             full_backup[coll_name] = list(db[coll_name].find({}, {"_id": 0}))
             
         json_data = json.dumps(full_backup, indent=4, ensure_ascii=False)

@@ -67,6 +67,7 @@ class WitherBot(commands.Bot):
             "cogs.logs",
             "cogs.stats",
             "cogs.deals",
+            "cogs.ht_monitor",
         ]
 
         for i, cog in enumerate(cogs_to_load, start=1):
