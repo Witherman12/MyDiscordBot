@@ -1,6 +1,7 @@
 import asyncio
 import datetime
 import os
+import re
 from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
@@ -20,12 +21,34 @@ ht_col = db["HellenicTrain"]
 TZ_GREECE = ZoneInfo("Europe/Athens")
 PRESS_URL = "https://www.hellenictrain.gr/press/"
 
+ALERT_CHANNEL_ID = 1416775397940531220
+
 MY_USER_ID = 522869870178729985
 
-# Προαιρετικό: αν βάλεις λέξεις-κλειδιά (π.χ. ("προκήρυξη", "αποτελέσματα")),
-# θα σου βάζει 🚨 ΠΡΟΤΕΡΑΙΟΤΗΤΑ στον τίτλο όταν ταιριάζουν.
-# Άφησέ το κενό () αν θες απλά ειδοποίηση για κάθε νέα ανακοίνωση.
-PRIORITY_KEYWORDS: tuple[str, ...] = ()
+# Προαιρετικό: λέξεις-κλειδιά για κόκκινο 🚨 alert (άφησέ το () για όλες τις ανακοινώσεις)
+def normalize_greek(text: str) -> str:
+    """Μετατρέπει σε πεζά και αφαιρεί τόνους (π.χ. 'Χαλκίδα' -> 'χαλκιδα')."""
+    nfd = unicodedata.normalize("NFD", text.lower())
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+
+
+# Ρίζες λέξεων (χωρίς τόνους) για Χαλκίδα-Αθήνα & αλλαγές δρομολογίων
+PRIORITY_KEYWORDS: tuple[str, ...] = (
+    # Γραμμή Χαλκίδα – Αθήνα
+    "χαλκιδ",
+    # Αλλαγές / τροποποιήσεις δρομολογίων
+    "αλλαγ",            # αλλαγή, αλλαγές
+    "τροποποιησ",       # τροποποίηση, τροποποιήσεις
+    "νεα δρομολογ",     # νέα δρομολόγια
+    "νεο δρομολογ",     # νέο δρομολόγιο
+    "προγραμμα δρομολογ",
+    "ωραρι",            # ωράριο, ωράρια
+    "ρυθμισ",           # κυκλοφοριακές ρυθμίσεις
+    "ακυρωσ",           # ακύρωση, ακυρώσεις
+    "αναστολ",          # αναστολή
+    "διακοπ",           # διακοπή, διακοπές
+    "καθυστερησ",       # καθυστέρηση, καθυστερήσεις
+)
 
 SKIP_TEXTS = {
     "περισσότερα", "διαβάστε περισσότερα", "read more",
@@ -62,13 +85,18 @@ class HellenicTrainMonitor(commands.Cog):
             return False
         return True
 
+    def _clean_title(self, raw_title: str) -> str:
+        cleaned = re.sub(
+            r"\s*(Διαβάστε\s+)?Περισσότερα\s*\.?$", "", raw_title, flags=re.IGNORECASE
+        )
+        return re.sub(r"\s+", " ", cleaned).strip()
+
     def _extract_announcements(self, html: str) -> list[dict]:
         soup = BeautifulSoup(html, "html.parser")
         root = soup.find("main") or soup
         items = []
         seen_urls = set()
 
-        # 1η προσπάθεια: Κλασικά blocks ανακοινώσεων (Drupal views / articles / cards)
         containers = root.select("article, .views-row, .press-item, .news-item, .node--type-press-release")
         for box in containers:
             link_el = box.select_one(
@@ -83,7 +111,8 @@ class HellenicTrainMonitor(commands.Cog):
                 continue
 
             heading = box.select_one("h1, h2, h3, h4, .views-field-title")
-            title = (heading.get_text(" ", strip=True) if heading else link_el.get_text(" ", strip=True)).strip()
+            raw_title = heading.get_text(" ", strip=True) if heading else link_el.get_text(" ", strip=True)
+            title = self._clean_title(raw_title)
             if len(title) < 6 or title.lower() in SKIP_TEXTS:
                 continue
 
@@ -93,7 +122,6 @@ class HellenicTrainMonitor(commands.Cog):
             seen_urls.add(full_url)
             items.append({"title": title, "url": full_url, "date": date_txt})
 
-        # 2η προσπάθεια (Fallback): Όλα τα links που οδηγούν σε υποσελίδες του /press/
         if len(items) < 2:
             for link_el in root.select("a[href]"):
                 href = link_el["href"].strip()
@@ -103,7 +131,7 @@ class HellenicTrainMonitor(commands.Cog):
                 if not self._is_valid_article_url(full_url) or full_url in seen_urls:
                     continue
 
-                title = link_el.get_text(" ", strip=True)
+                title = self._clean_title(link_el.get_text(" ", strip=True))
                 if len(title) < 10 or title.lower() in SKIP_TEXTS:
                     continue
 
@@ -128,10 +156,17 @@ class HellenicTrainMonitor(commands.Cog):
         except Exception as e:
             return 0, [], str(e)
 
-    async def _send_personal_dm(self, embed: discord.Embed, content: str = "") -> tuple[bool, str | None]:
+    async def _send_channel_alert(self, embed: discord.Embed, header: str) -> tuple[bool, str | None]:
         try:
-            user = self.bot.get_user(MY_USER_ID) or await self.bot.fetch_user(MY_USER_ID)
-            await user.send(content=content, embed=embed)
+            channel = self.bot.get_channel(ALERT_CHANNEL_ID)
+            if channel is None:
+                channel = await self.bot.fetch_channel(ALERT_CHANNEL_ID)
+
+            await channel.send(
+                content=f"<@{MY_USER_ID}> {header}",
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
             return True, None
         except Exception as e:
             return False, str(e)
@@ -146,11 +181,9 @@ class HellenicTrainMonitor(commands.Cog):
             print(f"⚠️ [HT Monitor] Σφάλμα ή κενή απάντηση: {error or '0 items'} (HTTP {status})")
             return
 
-        # Πρώτη εκτέλεση (άδεια βάση): αποθηκεύει σιωπηλά τις παλιές για να μη φάμε 20 DMs
         is_first_seed = ht_col.count_documents({}) == 0
         now_iso = datetime.datetime.now(TZ_GREECE).isoformat()
 
-        # Ανάποδα ώστε αν βγουν 2 μαζί να έρθουν με σωστή χρονολογική σειρά
         for item in reversed(items):
             if ht_col.find_one({"_id": item["url"]}):
                 continue
@@ -167,8 +200,13 @@ class HellenicTrainMonitor(commands.Cog):
             if is_first_seed:
                 continue
 
-            is_priority = any(kw.lower() in item["title"].lower() for kw in PRIORITY_KEYWORDS)
-            header = "🚨 **ΣΗΜΑΝΤΙΚΗ ΑΝΑΚΟΙΝΩΣΗ HELLENIC TRAIN!**" if is_priority else "🚆 **Νέα Ανακοίνωση — Hellenic Train**"
+            norm_title = normalize_greek(item["title"])
+            is_priority = any(kw in norm_title for kw in PRIORITY_KEYWORDS)
+            header = (
+                "🚨 **ΣΗΜΑΝΤΙΚΗ ΑΝΑΚΟΙΝΩΣΗ HELLENIC TRAIN!**"
+                if is_priority
+                else "🚆 **Νέα Ανακοίνωση — Hellenic Train**"
+            )
 
             desc = f"Πατήστε τον τίτλο για να ανοίξετε την ανακοίνωση.\n🔗 {item['url']}"
             if item["date"]:
@@ -182,11 +220,11 @@ class HellenicTrainMonitor(commands.Cog):
             )
             embed.set_footer(text=f"Εντοπίστηκε: {datetime.datetime.now(TZ_GREECE).strftime('%d/%m/%Y %H:%M:%S')}")
 
-            ok, dm_err = await self._send_personal_dm(embed=embed, content=header)
+            ok, err = await self._send_channel_alert(embed=embed, header=header)
             if ok:
-                print(f"✅ [HT Monitor] Εστάλη DM για: {item['title']}")
+                print(f"✅ [HT Monitor] Εστάλη ειδοποίηση για: {item['title']}")
             else:
-                print(f"❌ [HT Monitor] Αποτυχία DM: {dm_err}")
+                print(f"❌ [HT Monitor] Αποτυχία αποστολής στο κανάλι: {err}")
             await asyncio.sleep(1.5)
 
         if is_first_seed:
@@ -197,12 +235,12 @@ class HellenicTrainMonitor(commands.Cog):
         await self.bot.wait_until_ready()
 
     # ----------------------------------------------------
-    # /check_ht : ΔΙΑΓΝΩΣΤΙΚΟΣ ΕΛΕΓΧΟΣ & TEST DM (ADMINS ONLY)
+    # /check_ht : ΔΙΑΓΝΩΣΤΙΚΟΣ ΕΛΕΓΧΟΣ & TEST ALERT (ADMINS ONLY)
     # ----------------------------------------------------
     @app_commands.command(name="check_ht", description="Έλεγχος σύνδεσης με hellenictrain.gr/press (Admins Only)")
     @app_commands.checks.has_permissions(administrator=True)
-    @app_commands.describe(send_test_dm="True για να σου στείλει ένα δοκιμαστικό DM τώρα")
-    async def check_ht_cmd(self, interaction: discord.Interaction, send_test_dm: bool = False):
+    @app_commands.describe(send_test_alert="True για δοκιμαστική ειδοποίηση με mention στο ιδιωτικό κανάλι")
+    async def check_ht_cmd(self, interaction: discord.Interaction, send_test_alert: bool = False):
         await interaction.response.defer(ephemeral=True)
         status, items, error = await self.fetch_press_page()
 
@@ -214,25 +252,29 @@ class HellenicTrainMonitor(commands.Cog):
             return
 
         lines = [
-            f"• [{it['title'][:80]}](<{it['url']}>)" + (f" *({it['date']})*" if it["date"] else "")
+            f"• [{it['title'][:85]}](<{it['url']}>)" + (f" *({it['date']})*" if it["date"] else "")
             for it in items[:5]
         ]
         preview = "\n".join(lines) if lines else "*(Δεν εντοπίστηκαν links ανακοινώσεων στο HTML)*"
 
-        dm_note = ""
-        if send_test_dm:
+        test_note = ""
+        if send_test_alert:
             test_embed = discord.Embed(
                 title="✅ Test Ειδοποίησης Hellenic Train",
-                description="Τα προσωπικά DMs από το bot δουλεύουν κανονικά! Μόλις βγει νέα ανακοίνωση θα σου έρθει εδώ αμέσως.",
+                description="Το ιδιωτικό κανάλι και το mention δουλεύουν κανονικά! Μόλις βγει νέα ανακοίνωση θα σου έρθει εδώ αμέσως.",
                 color=discord.Color.green(),
             )
-            ok, dm_err = await self._send_personal_dm(embed=test_embed, content="🚆 **Test Notification**")
-            dm_note = "\n\n📩 **Test DM:** Εστάλη επιτυχώς!" if ok else f"\n\n❌ **Test DM απέτυχε:** `{dm_err}` (έλεγξε αν έχεις ανοιχτά DMs από τον server)"
+            ok, err = await self._send_channel_alert(embed=test_embed, header="🚆 **Test Notification**")
+            test_note = (
+                f"\n\n📢 **Test Alert:** Εστάλη επιτυχώς στο <#{ALERT_CHANNEL_ID}>!"
+                if ok
+                else f"\n\n❌ **Test Alert απέτυχε:** `{err}` (έλεγξε το `ALERT_CHANNEL_ID` και τα permissions του bot στο κανάλι)"
+            )
 
         await interaction.followup.send(
             f"🔍 **Hellenic Train Check (`HTTP {status}`)**\n"
             f"Βρέθηκαν **{len(items)}** ανακοινώσεις στη σελίδα.\n\n"
-            f"**5 πιο πρόσφατες:**\n{preview}{dm_note}",
+            f"**5 πιο πρόσφατες:**\n{preview}{test_note}",
             ephemeral=True,
         )
 
